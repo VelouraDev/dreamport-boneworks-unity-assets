@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -66,14 +66,13 @@ fn decode_unity_mesh_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
     if output.len() < 64 { return BAD_ARGUMENTS; }
     for b in output.iter_mut() { *b = 0; }
     output[0..4].copy_from_slice(b"UMM1");
-    let _le = true; // object payload bytes are already in file endian; we assume LE for BONEWORKS prototype
+    let _le = true; // BONEWORKS prototype assumes LE payload
     if input.len() < 32 { return CORRUPT; }
 
     let mut p: usize = 0;
     let name_len = read_i32_le(input, p).unwrap_or(-1);
     if name_len < 0 || name_len > 1024 { return CORRUPT; }
     p += 4 + (name_len as usize);
-    // align4
     let rem = p % 4; if rem != 0 { p += 4 - rem; }
     if p + 4 > input.len() { return CORRUPT; }
     let submesh_count = read_i32_le(input, p).unwrap_or(-1); p += 4;
@@ -95,7 +94,6 @@ fn decode_unity_mesh_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
         if end_v > total_vertex_count { total_vertex_count = end_v; }
     }
 
-    // scan for index buffer marker
     let expected16 = (total_index_count as usize).saturating_mul(2);
     let mut index_format: i32 = -1;
     let mut index_buffer_len: u32 = 0;
@@ -113,13 +111,41 @@ fn decode_unity_mesh_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
         scan += 1;
     }
 
-    write_u32_le(output, 4, 1); // struct version
+    write_u32_le(output, 4, 1);
     write_u32_le(output, 8, total_vertex_count);
     write_u32_le(output, 12, total_index_count);
     write_i32_le(output, 16, index_format);
     write_i32_le(output, 20, submesh_count);
     write_u32_le(output, 24, index_buffer_len);
     write_u32_le(output, 28, name_len as u32);
+    output.len() as i64
+}
+
+// Generic info decoder for any Unity object payload: returns fixed 64-byte struct.
+// Layout: magic(4)="UAI1" ver(u32)=1 payloadLen(u32) nameLen(u32) nameHash(u32) reserved...
+fn decode_unity_asset_info_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UAI1");
+    write_u32_le(output, 4, 1);
+    write_u32_le(output, 8, input.len() as u32);
+
+    let name_len = read_i32_le(input, 0).unwrap_or(-1);
+    if name_len >= 0 && name_len <= 1024 && (4 + (name_len as usize)) <= input.len() {
+        write_u32_le(output, 12, name_len as u32);
+        // simple FNV-1a hash of name bytes for quick identification
+        let mut hash: u32 = 2166136261;
+        let bytes = &input[4..4 + (name_len as usize)];
+        let mut i = 0usize;
+        while i < bytes.len() {
+            hash ^= bytes[i] as u32;
+            hash = hash.wrapping_mul(16777619);
+            i += 1;
+        }
+        write_u32_le(output, 16, hash);
+    } else {
+        write_i32_le(output, 12, -1);
+    }
     output.len() as i64
 }
 
@@ -134,6 +160,8 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
 
     let wrote = if name == b"unity-mesh-meta-v1" {
         decode_unity_mesh_meta_v1(input, output)
+    } else if name == b"unity-asset-info-v1" {
+        decode_unity_asset_info_v1(input, output)
     } else {
         UNSUPPORTED
     };
@@ -186,7 +214,7 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
     let version = match read_u32_be(&head, 8) { Some(v) => v, None => return CORRUPT };
     let data_offset = match read_u32_be(&head, 12) { Some(v) => v, None => return CORRUPT };
     let endian = head[16];
-    let le = endian == 0;
+    let _le = endian == 0;
 
     if version < 7 || version > 100 { return UNSUPPORTED; }
 
@@ -334,5 +362,6 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         LAST_OUTPUT.len() as i64
     }
 }
+
 
 
