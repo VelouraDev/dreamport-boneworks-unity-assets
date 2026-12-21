@@ -673,20 +673,16 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
             _ => None,
         };
 
+        // Only emit useful classes to keep listing size sane for Dreamport preparation.
         if let Some(kind_name) = kind {
             let line = format!("{{\"path\":\"{}/{}/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
                 fp, kind_name, path_id, class_id, abs_off, byte_size, byte_size);
             push_line(&mut out, &line);
             emitted += 1;
-        } else if emitted < 8000 {
-            let line = format!("{{\"path\":\"{}/objects/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
-                fp, path_id, class_id, abs_off, byte_size, byte_size);
-            push_line(&mut out, &line);
-            emitted += 1;
         }
 
         k += 1;
-        if emitted >= 20000 { break; }
+        if emitted >= 4000 { break; }
     }
 
     unsafe {
