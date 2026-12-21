@@ -627,13 +627,14 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         }
     }
 
+    // Fingerprint to avoid cross-container path collisions (multiple containers are listed/merged).
+    let fp = format!("sf_{:x}_{:x}_{:x}", metadata_size, data_offset as u32, (container_len as u64));
+
     let mut out: Vec<u8> = Vec::new();
     let archive = format!("{{\"archive\":{{\"indexAt\":0,\"indexLength\":{},\"mount\":\"\"}}}}", metadata_size);
     push_line(&mut out, &archive);
-    let info = format!("{{\"path\":\"__unity__/info.json\",\"offset\":0,\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}", metadata_size, metadata_size);
-    push_line(&mut out, &info);
     for (idx, ext) in externals.iter().enumerate() {
-        let line = format!("{{\"path\":\"__unity__/externals/{}.txt\",\"offset\":0,\"length\":0,\"method\":0,\"size\":0,\"decoder\":\"stored\",\"external\":\"{}\"}}", idx+1, ext.replace('\\', "/"));
+        let line = format!("{{\"path\":\"__unity__/{}/externals/{}.txt\",\"offset\":0,\"length\":0,\"method\":0,\"size\":0,\"decoder\":\"stored\",\"external\":\"{}\"}}", fp, idx+1, ext.replace('\\', "/"));
         push_line(&mut out, &line);
     }
 
@@ -673,13 +674,13 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         };
 
         if let Some(kind_name) = kind {
-            let line = format!("{{\"path\":\"{}/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
-                kind_name, path_id, class_id, abs_off, byte_size, byte_size);
+            let line = format!("{{\"path\":\"{}/{}/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
+                fp, kind_name, path_id, class_id, abs_off, byte_size, byte_size);
             push_line(&mut out, &line);
             emitted += 1;
         } else if emitted < 8000 {
-            let line = format!("{{\"path\":\"objects/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
-                path_id, class_id, abs_off, byte_size, byte_size);
+            let line = format!("{{\"path\":\"{}/objects/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
+                fp, path_id, class_id, abs_off, byte_size, byte_size);
             push_line(&mut out, &line);
             emitted += 1;
         }
