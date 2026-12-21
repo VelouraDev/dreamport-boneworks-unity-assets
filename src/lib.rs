@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -144,6 +144,65 @@ fn decode_unity_asset_info_v1(input: &[u8], output: &mut [u8]) -> i64 {
         write_u32_le(output, 16, hash);
     } else {
         write_i32_le(output, 12, -1);
+    }
+    output.len() as i64
+}
+
+fn find_ascii(input: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() || needle.len() > input.len() { return None; }
+    let mut i = 0usize;
+    while i + needle.len() <= input.len() {
+        if &input[i..i+needle.len()] == needle { return Some(i); }
+        i += 1;
+    }
+    None
+}
+
+fn read_name_len(input: &[u8]) -> i32 {
+    let n = read_i32_le(input, 0).unwrap_or(-1);
+    if n < 0 || n > 1024 || (4 + (n as usize)) > input.len() { return -1; }
+    n
+}
+
+// UTX1 v1 texture meta (64 bytes)
+// magic "UTX1", ver u32, payloadLen u32, nameLen i32, nameHash u32, hasResS u32, resSStringOffset u32, reserved...
+fn decode_unity_texture_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UTX1");
+    write_u32_le(output, 4, 1);
+    write_u32_le(output, 8, input.len() as u32);
+    let name_len = read_name_len(input);
+    write_i32_le(output, 12, name_len);
+    if name_len >= 0 {
+        let mut hash: u32 = 2166136261;
+        let bytes = &input[4..4 + (name_len as usize)];
+        let mut i = 0usize;
+        while i < bytes.len() { hash ^= bytes[i] as u32; hash = hash.wrapping_mul(16777619); i += 1; }
+        write_u32_le(output, 16, hash);
+    }
+    if let Some(pos) = find_ascii(input, b".resS") {
+        write_u32_le(output, 20, 1);
+        write_u32_le(output, 24, pos as u32);
+    }
+    output.len() as i64
+}
+
+// UMA1 v1 material meta (64 bytes)
+fn decode_unity_material_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UMA1");
+    write_u32_le(output, 4, 1);
+    write_u32_le(output, 8, input.len() as u32);
+    let name_len = read_name_len(input);
+    write_i32_le(output, 12, name_len);
+    if name_len >= 0 {
+        let mut hash: u32 = 2166136261;
+        let bytes = &input[4..4 + (name_len as usize)];
+        let mut i = 0usize;
+        while i < bytes.len() { hash ^= bytes[i] as u32; hash = hash.wrapping_mul(16777619); i += 1; }
+        write_u32_le(output, 16, hash);
     }
     output.len() as i64
 }
@@ -349,6 +408,10 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_asset_info_v1(input, output)
     } else if name == b"unity-mesh-v1" {
         decode_unity_mesh_v1(input, output)
+    } else if name == b"unity-texture-meta-v1" {
+        decode_unity_texture_meta_v1(input, output)
+    } else if name == b"unity-material-meta-v1" {
+        decode_unity_material_meta_v1(input, output)
     } else {
         UNSUPPORTED
     };
