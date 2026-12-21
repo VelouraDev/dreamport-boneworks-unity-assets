@@ -1,1 +1,1 @@
-{ "abi": 4, "decoders": ["example"] }
+{ "abi": 4, "readers": ["boneworks-unity-assets"], "decoders": ["unity-mesh-meta-v1"] }

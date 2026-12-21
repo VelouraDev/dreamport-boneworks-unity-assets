@@ -1,5 +1,5 @@
 [package]
-name = "dream_module"
+name = "boneworks_unity_assets"
 version = "0.1.0"
 edition = "2021"
 publish = false
