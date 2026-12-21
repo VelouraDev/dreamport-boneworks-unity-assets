@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "boneworks_unity_assets"
+name = "dream_module"
 version = "0.1.0"

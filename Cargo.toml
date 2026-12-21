@@ -1,5 +1,5 @@
 [package]
-name = "boneworks_unity_assets"
+name = "dream_module"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -18,3 +18,4 @@ panic = "abort"
 overflow-checks = false
 debug = false
 strip = true
+
