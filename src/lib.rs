@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -133,7 +133,6 @@ fn decode_unity_asset_info_v1(input: &[u8], output: &mut [u8]) -> i64 {
     let name_len = read_i32_le(input, 0).unwrap_or(-1);
     if name_len >= 0 && name_len <= 1024 && (4 + (name_len as usize)) <= input.len() {
         write_u32_le(output, 12, name_len as u32);
-        // simple FNV-1a hash of name bytes for quick identification
         let mut hash: u32 = 2166136261;
         let bytes = &input[4..4 + (name_len as usize)];
         let mut i = 0usize;
@@ -146,6 +145,192 @@ fn decode_unity_asset_info_v1(input: &[u8], output: &mut [u8]) -> i64 {
     } else {
         write_i32_le(output, 12, -1);
     }
+    output.len() as i64
+}
+
+// UMSH v1 binary layout (little-endian)
+// 0x00 magic "UMSH"
+// 0x04 version u32 = 1
+// 0x08 vertexCount u32
+// 0x0C indexCount u32
+// 0x10 indexFormat u32 (0=u16,1=u32)
+// 0x14 vertexStride u32 (bytes in source stream)
+// 0x18 positionsOffset u32 (float32 xyz)
+// 0x1C positionsBytes u32
+// 0x20 normalsOffset u32 (float32 xyz)
+// 0x24 normalsBytes u32
+// 0x28 uvsOffset u32 (float32 uv)
+// 0x2C uvsBytes u32
+// 0x30 indicesOffset u32
+// 0x34 indicesBytes u32
+// 0x38 subMeshCount u32
+// 0x3C reserved u32
+// data follows at offsets
+fn decode_unity_mesh_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UMSH");
+    write_u32_le(output, 4, 1);
+
+    if input.len() < 32 { return CORRUPT; }
+    let mut p: usize = 0;
+    let name_len = read_i32_le(input, p).unwrap_or(-1);
+    if name_len < 0 || name_len > 1024 { return CORRUPT; }
+    p += 4 + (name_len as usize);
+    let rem = p % 4; if rem != 0 { p += 4 - rem; }
+    if p + 4 > input.len() { return CORRUPT; }
+    let submesh_count = read_i32_le(input, p).unwrap_or(-1); p += 4;
+    if submesh_count < 0 || submesh_count > 4096 { return CORRUPT; }
+
+    let mut total_index_count: u32 = 0;
+    for _ in 0..submesh_count {
+        if p + 48 > input.len() { return CORRUPT; }
+        p += 4; // firstByte
+        let index_count = read_u32_le(input, p).unwrap_or(0); p += 4;
+        p += 4; // topology
+        p += 4; // baseVertex
+        p += 4; // firstVertex
+        p += 4; // vertexCount
+        p += 24; // localAABB
+        total_index_count = total_index_count.saturating_add(index_count);
+    }
+
+    let expected16 = (total_index_count as usize).saturating_mul(2);
+    let mut index_format: i32 = -1;
+    let mut index_buffer_pos: usize = 0;
+    let mut index_buffer_len: usize = 0;
+    let mut scan = p;
+    while scan + 12 <= input.len() {
+        if input[scan] == 0 && input[scan+1] <= 1 && input[scan+2] <= 1 && input[scan+3] <= 1 {
+            let fmt = read_i32_le(input, scan+4).unwrap_or(-1);
+            let lenb = read_i32_le(input, scan+8).unwrap_or(-1);
+            if (fmt == 0 && (lenb as usize) == expected16) || (fmt == 1 && (lenb as usize) == expected16 * 2) {
+                index_format = fmt;
+                index_buffer_pos = scan + 12;
+                index_buffer_len = lenb as usize;
+                break;
+            }
+        }
+        scan += 1;
+    }
+    if index_format < 0 || index_buffer_pos + index_buffer_len > input.len() { return CORRUPT; }
+
+    let mut after_index = index_buffer_pos + index_buffer_len;
+    let rem2 = after_index % 4; if rem2 != 0 { after_index += 4 - rem2; }
+    if after_index + 8 > input.len() { return CORRUPT; }
+
+    let vertex_count = read_i32_le(input, after_index).unwrap_or(-1); after_index += 4;
+    let channel_count = read_i32_le(input, after_index).unwrap_or(-1); after_index += 4;
+    if vertex_count <= 0 || vertex_count > 2_000_000 || channel_count < 0 || channel_count > 32 { return CORRUPT; }
+
+    let mut ch_stream = [0u8; 32];
+    let mut ch_offset = [0u8; 32];
+    let mut ch_format = [0u8; 32];
+    let mut ch_dim = [0u8; 32];
+    let mut cidx = 0usize;
+    while cidx < (channel_count as usize) {
+        if after_index + 4 > input.len() { return CORRUPT; }
+        if cidx < 32 {
+            ch_stream[cidx] = input[after_index];
+            ch_offset[cidx] = input[after_index+1];
+            ch_format[cidx] = input[after_index+2];
+            ch_dim[cidx] = input[after_index+3];
+        }
+        after_index += 4;
+        cidx += 1;
+    }
+    if after_index + 4 > input.len() { return CORRUPT; }
+    let data_size = read_i32_le(input, after_index).unwrap_or(-1); after_index += 4;
+    if data_size <= 0 { return CORRUPT; }
+    let data_size_us = data_size as usize;
+    if after_index + data_size_us > input.len() { return CORRUPT; }
+
+    let mut stride: usize = 0;
+    let mut ci = 0usize;
+    while ci < (channel_count as usize) && ci < 32 {
+        if ch_dim[ci] > 0 {
+            let fmt_size = match ch_format[ci] { 0=>4,1=>2,2=>1,3=>1,4=>2,5=>2,6=>1,7=>1,8=>2,9=>2,10=>4,11=>4,_=>4 };
+            let end_off = (ch_offset[ci] as usize) + fmt_size * (ch_dim[ci] as usize);
+            if end_off > stride { stride = end_off; }
+        }
+        ci += 1;
+    }
+    if stride == 0 { return CORRUPT; }
+    if (vertex_count as usize) * stride > data_size_us {
+        let inferred = data_size_us / (vertex_count as usize);
+        if inferred == 0 { return CORRUPT; }
+        stride = inferred;
+    }
+
+    let vc = vertex_count as usize;
+    let ic = total_index_count as usize;
+    let pos_bytes = vc * 12;
+    let nrm_bytes = vc * 12;
+    let uv_bytes = vc * 8;
+    let idx_bytes = if index_format == 0 { ic * 2 } else { ic * 4 };
+
+    let header_size: usize = 64;
+    let pos_off = header_size;
+    let nrm_off = pos_off + pos_bytes;
+    let uv_off = nrm_off + nrm_bytes;
+    let idx_off = uv_off + uv_bytes;
+    let total = idx_off + idx_bytes;
+    if output.len() != total { return BAD_ARGUMENTS; } // caller must provide exact size
+
+    // header
+    write_u32_le(output, 8, vc as u32);
+    write_u32_le(output, 12, ic as u32);
+    write_u32_le(output, 16, index_format as u32);
+    write_u32_le(output, 20, stride as u32);
+    write_u32_le(output, 24, pos_off as u32);
+    write_u32_le(output, 28, pos_bytes as u32);
+    write_u32_le(output, 32, nrm_off as u32);
+    write_u32_le(output, 36, nrm_bytes as u32);
+    write_u32_le(output, 40, uv_off as u32);
+    write_u32_le(output, 44, uv_bytes as u32);
+    write_u32_le(output, 48, idx_off as u32);
+    write_u32_le(output, 52, idx_bytes as u32);
+    write_u32_le(output, 56, submesh_count as u32);
+
+    // vertices
+    let mut v = 0usize;
+    while v < vc {
+        let vbase = after_index + v * stride;
+        // position (ch0)
+        if channel_count > 0 && ch_dim[0] >= 3 && ch_format[0] == 0 {
+            let off = vbase + (ch_offset[0] as usize);
+            if off + 12 <= after_index + data_size_us {
+                let dst = pos_off + v * 12;
+                output[dst..dst+12].copy_from_slice(&input[off..off+12]);
+            }
+        }
+        // normal (ch1)
+        if channel_count > 1 && ch_dim[1] >= 3 && ch_format[1] == 0 {
+            let off = vbase + (ch_offset[1] as usize);
+            if off + 12 <= after_index + data_size_us {
+                let dst = nrm_off + v * 12;
+                output[dst..dst+12].copy_from_slice(&input[off..off+12]);
+            }
+        }
+        // uv0 (ch4)
+        if channel_count > 4 && ch_dim[4] >= 2 && ch_format[4] == 0 {
+            let off = vbase + (ch_offset[4] as usize);
+            if off + 8 <= after_index + data_size_us {
+                let dst = uv_off + v * 8;
+                output[dst..dst+8].copy_from_slice(&input[off..off+8]);
+            }
+        }
+        v += 1;
+    }
+
+    // indices
+    if index_format == 0 {
+        // copy as-is (u16 LE)
+        output[idx_off..idx_off+idx_bytes].copy_from_slice(&input[index_buffer_pos..index_buffer_pos+idx_bytes]);
+    } else {
+        output[idx_off..idx_off+idx_bytes].copy_from_slice(&input[index_buffer_pos..index_buffer_pos+idx_bytes]);
+    }
+
     output.len() as i64
 }
 
@@ -162,6 +347,8 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_mesh_meta_v1(input, output)
     } else if name == b"unity-asset-info-v1" {
         decode_unity_asset_info_v1(input, output)
+    } else if name == b"unity-mesh-v1" {
+        decode_unity_mesh_v1(input, output)
     } else {
         UNSUPPORTED
     };
