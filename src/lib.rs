@@ -66,7 +66,7 @@ fn decode_unity_mesh_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
     if output.len() < 64 { return BAD_ARGUMENTS; }
     for b in output.iter_mut() { *b = 0; }
     output[0..4].copy_from_slice(b"UMM1");
-    let le = true; // object payload bytes are already in file endian; we assume LE for BONEWORKS prototype
+    let _le = true; // object payload bytes are already in file endian; we assume LE for BONEWORKS prototype
     if input.len() < 32 { return CORRUPT; }
 
     let mut p: usize = 0;
@@ -283,7 +283,7 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
     push_line(&mut out, &info);
     // externals as info entries
     for (idx, ext) in externals.iter().enumerate() {
-        let line = format!("{{\"path\":\"__unity__/externals/{}.txt\",\"offset\":0,\"length\":0,\"method\":0,\"size\":0,\"decoder\":\"stored\",\"external\":\"{}\"}}", idx+1, ext.replace('\\', '/'));
+        let line = format!("{{\"path\":\"__unity__/externals/{}.txt\",\"offset\":0,\"length\":0,\"method\":0,\"size\":0,\"decoder\":\"stored\",\"external\":\"{}\"}}", idx+1, ext.replace('\\', "/"));
         push_line(&mut out, &line);
     }
 
@@ -334,4 +334,5 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         LAST_OUTPUT.len() as i64
     }
 }
+
 
