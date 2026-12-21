@@ -449,6 +449,46 @@ fn read_cstring(buf: &[u8], mut off: usize) -> Option<(String, usize)> {
     Some((s, off + 1))
 }
 
+fn looks_like_object_table(meta: &[u8], off: usize, count: i32, data_offset: u32, file_size: i64, version: u32) -> bool {
+    if count < 1 || count > 500000 { return false; }
+    let mut p = off;
+    let mut seen = 0i32;
+    let check = if count < 8 { count } else { 8 };
+    while seen < check {
+        if version >= 17 {
+            let rem = p % 4;
+            if rem != 0 { p += 4 - rem; }
+        }
+        if p + 24 > meta.len() { return false; }
+        let path_id = read_i64_le(meta, p).unwrap_or(i64::MIN);
+        let byte_start = read_u32_le(meta, p+8).unwrap_or(u32::MAX);
+        let byte_size = read_u32_le(meta, p+12).unwrap_or(u32::MAX);
+        let type_index = read_i32_le(meta, p+16).unwrap_or(-999);
+        if path_id == 0 { return false; }
+        if type_index < -1 || type_index > 100000 { return false; }
+        let abs = (data_offset as u64) + (byte_start as u64);
+        let end = abs + (byte_size as u64);
+        if end > (file_size as u64) { return false; }
+        if byte_size > 2_000_000_000 { return false; }
+        p += 20; // pathId(8)+byteStart(4)+byteSize(4)+typeIndex(4)
+        // v17 has no scriptTypeIndex/classId in object entry; but some versions do. We'll validate loosely.
+        seen += 1;
+    }
+    true
+}
+
+fn find_object_table(meta: &[u8], data_offset: u32, file_size: i64, version: u32) -> Option<(usize, i32)> {
+    let mut off: usize = 20;
+    while off + 4 <= meta.len() {
+        let count = read_i32_le(meta, off).unwrap_or(-1);
+        if looks_like_object_table(meta, off + 4, count, data_offset, file_size, version) {
+            return Some((off + 4, count));
+        }
+        off += 4;
+    }
+    None
+}
+
 // Minimal Unity SerializedFile lister (v17-ish, Unity 2018.x). Emits archive line + object entries.
 #[no_mangle]
 pub extern "C" fn dp_list(container_len: i64) -> i64 {
@@ -508,23 +548,58 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
     let object_count = match read_i32_le(&meta, p) { Some(v) => v, None => return CORRUPT }; p += 4;
     if object_count < 0 || object_count > 2_000_000 { return CORRUPT; }
 
-    // Parse script types (v11+) to advance offset, then collect externals (heuristic scan)
+    // Best-effort script/externals parsing; if it drifts, fall back to object-table scan.
+    let mut p_obj = p;
+    let mut object_count: i32 = -1;
+
     if version >= 11 {
-        let script_count = read_i32_le(&meta, p).unwrap_or(0); p += 4;
-        for _ in 0..script_count.max(0) {
-            if p + 4 > meta.len() { break; }
-            let _local_file_index = read_i32_le(&meta, p).unwrap_or(0); p += 4;
-            if version >= 14 {
-                let rem = p % 4; if rem != 0 { p += 4-rem; }
-                p += 8;
-            } else {
-                p += 4;
+        let script_count = read_i32_le(&meta, p).unwrap_or(-1);
+        if script_count >= 0 && script_count < 200000 {
+            p += 4;
+            let mut ok_scripts = true;
+            let mut si = 0;
+            while si < script_count {
+                if p + 4 > meta.len() { ok_scripts = false; break; }
+                let _local_file_index = read_i32_le(&meta, p).unwrap_or(0); p += 4;
+                if version >= 14 {
+                    let rem = p % 4; if rem != 0 { p += 4-rem; }
+                    if p + 8 > meta.len() { ok_scripts = false; break; }
+                    p += 8;
+                } else {
+                    if p + 4 > meta.len() { ok_scripts = false; break; }
+                    p += 4;
+                }
+                si += 1;
             }
+            if ok_scripts { p_obj = p; }
         }
     }
-    // External refs heuristic (null-terminated path-like strings in remaining metadata)
+
+    // Try externals count + externals table (v6+ style: count then entries)
+    // Heuristic: if next i32 is small non-negative and following bytes look like externals/objectCount, accept.
+    let mut ext_count_guess = read_i32_le(&meta, p_obj).unwrap_or(-1);
+    if ext_count_guess >= 0 && ext_count_guess < 1024 {
+        // skip externals conservatively by scanning for object table after this region
+        // (full externals parsing is format-fragile; scanner below is authoritative)
+        let _ = ext_count_guess;
+    }
+
+    // Authoritative: scan for object table
+    if let Some((obj_off, cnt)) = find_object_table(&meta, data_offset, container_len, version) {
+        p = obj_off;
+        object_count = cnt;
+    } else {
+        // fallback to previous position
+        p = p_obj;
+        object_count = read_i32_le(&meta, p).unwrap_or(-1);
+        p += 4;
+    }
+
+    if object_count < 0 || object_count > 2_000_000 { return CORRUPT; }
+
+    // External refs heuristic (best effort, from whole metadata)
     let mut externals: Vec<String> = Vec::new();
-    let mut i = p;
+    let mut i = 0usize;
     while i < meta.len() {
         let b = meta[i];
         let is_start = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z');
@@ -553,20 +628,18 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
     }
 
     let mut out: Vec<u8> = Vec::new();
-    // archive line (indexAt/indexLength = metadata range)
     let archive = format!("{{\"archive\":{{\"indexAt\":0,\"indexLength\":{},\"mount\":\"\"}}}}", metadata_size);
     push_line(&mut out, &archive);
-    // info line as pseudo-entry
     let info = format!("{{\"path\":\"__unity__/info.json\",\"offset\":0,\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}", metadata_size, metadata_size);
     push_line(&mut out, &info);
-    // externals as info entries
     for (idx, ext) in externals.iter().enumerate() {
         let line = format!("{{\"path\":\"__unity__/externals/{}.txt\",\"offset\":0,\"length\":0,\"method\":0,\"size\":0,\"decoder\":\"stored\",\"external\":\"{}\"}}", idx+1, ext.replace('\\', "/"));
         push_line(&mut out, &line);
     }
 
     let mut emitted = 0i32;
-    for _i in 0..object_count {
+    let mut k = 0i32;
+    while k < object_count {
         if version >= 17 {
             let rem = p % 4;
             if rem != 0 { p += 4 - rem; }
@@ -579,8 +652,14 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
 
         let class_id = if type_index >= 0 && (type_index as usize) < type_class_ids.len() { type_class_ids[type_index as usize] } else { -1 };
         let abs_off = (data_offset as u64).saturating_add(byte_start as u64);
+        let end64 = abs_off.saturating_add(byte_size as u64);
 
-        // Emit typed paths for useful asset classes + generic fallback (capped)
+        // Hard safety: only emit entries fully inside container.
+        if abs_off >= (container_len as u64) || end64 > (container_len as u64) || byte_size == 0 {
+            k += 1;
+            continue;
+        }
+
         let kind = match class_id {
             43 => Some("meshes"),
             28 => Some("textures"),
@@ -593,9 +672,9 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
             _ => None,
         };
 
-        if let Some(k) = kind {
+        if let Some(kind_name) = kind {
             let line = format!("{{\"path\":\"{}/{}/class_{}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
-                k, path_id, class_id, abs_off, byte_size, byte_size);
+                kind_name, path_id, class_id, abs_off, byte_size, byte_size);
             push_line(&mut out, &line);
             emitted += 1;
         } else if emitted < 8000 {
@@ -604,6 +683,9 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
             push_line(&mut out, &line);
             emitted += 1;
         }
+
+        k += 1;
+        if emitted >= 20000 { break; }
     }
 
     unsafe {
