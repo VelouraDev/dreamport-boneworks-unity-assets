@@ -1,1 +1,1 @@
-{ "abi": 4, "readers": ["boneworks-unity-assets"], "decoders": ["unity-mesh-meta-v1", "unity-asset-info-v1", "unity-mesh-v1", "unity-texture-meta-v1", "unity-material-meta-v1", "unity-transform-v1", "unity-meshfilter-v1"] }
+{ "abi": 4, "readers": ["boneworks-unity-assets"], "decoders": ["unity-mesh-meta-v1", "unity-asset-info-v1", "unity-mesh-v1", "unity-texture-meta-v1", "unity-material-meta-v1", "unity-transform-v1", "unity-meshfilter-v1", "unity-gameobject-meta-v1", "unity-gameobject-v1", "unity-meshrenderer-meta-v1", "unity-meshrenderer-v1"] }

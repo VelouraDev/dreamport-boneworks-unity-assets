@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1","unity-gameobject-meta-v1","unity-gameobject-v1","unity-meshrenderer-meta-v1","unity-meshrenderer-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -189,6 +189,103 @@ fn decode_unity_texture_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
 }
 
 // UMA1 v1 material meta (64 bytes)
+fn read_name_at(input: &[u8], off: usize) -> (i32, u32) {
+    let n = read_i32_le(input, off).unwrap_or(-1);
+    if n < 0 || n > 4096 || (off + 4 + (n as usize)) > input.len() { return (-1, 0); }
+    let mut hash: u32 = 2166136261;
+    let bytes = &input[off+4..off+4+(n as usize)];
+    let mut i=0usize; while i<bytes.len(){ hash ^= bytes[i] as u32; hash = hash.wrapping_mul(16777619); i+=1; }
+    (n, hash)
+}
+
+// UGM1 (64 bytes): gameobject meta
+fn decode_unity_gameobject_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UGM1"); write_u32_le(output,4,1);
+    if input.len() < 8 { return CORRUPT; }
+    let comp_count = read_i32_le(input,0).unwrap_or(-1);
+    if comp_count < 0 || comp_count > 256 { return CORRUPT; }
+    let mut p = 4usize + (comp_count as usize)*12;
+    if p + 4 > input.len() { return CORRUPT; }
+    let _layer = read_i32_le(input,p).unwrap_or(0); p+=4;
+    if p + 4 > input.len() { return CORRUPT; }
+    let (name_len, name_hash) = read_name_at(input,p);
+    write_u32_le(output,8, comp_count as u32);
+    write_i32_le(output,12, name_len);
+    write_u32_le(output,16, name_hash);
+    64
+}
+
+// UGO1 variable: 32-byte header + compCount*12 + nameLen bytes
+// header: magic,ver,compCount,nameLen,nameHash,componentsOffset,nameOffset,reserved
+fn decode_unity_gameobject_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if input.len() < 8 { return CORRUPT; }
+    let comp_count = read_i32_le(input,0).unwrap_or(-1);
+    if comp_count < 0 || comp_count > 256 { return CORRUPT; }
+    let mut p = 4usize + (comp_count as usize)*12;
+    if p + 4 > input.len() { return CORRUPT; }
+    let _layer = read_i32_le(input,p).unwrap_or(0); p+=4;
+    let (name_len, name_hash) = read_name_at(input,p);
+    let nlen = if name_len < 0 { 0 } else { name_len as usize };
+    let comps_off = 32usize;
+    let comps_bytes = (comp_count as usize) * 12;
+    let name_off = comps_off + comps_bytes;
+    let total = name_off + nlen;
+    if output.len() != total { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UGO1"); write_u32_le(output,4,1);
+    write_u32_le(output,8, comp_count as u32);
+    write_u32_le(output,12, nlen as u32);
+    write_u32_le(output,16, name_hash);
+    write_u32_le(output,20, comps_off as u32);
+    write_u32_le(output,24, name_off as u32);
+    // components
+    let mut c = 0usize;
+    while c < (comp_count as usize) {
+        let src = 4 + c*12;
+        let dst = comps_off + c*12;
+        if src+12 <= input.len() && dst+12 <= output.len() {
+            let (fid,pid)=read_pptr(input,src).unwrap_or((0,0));
+            write_i32_le(output,dst,fid);
+            write_i64_le(output,dst+4,pid);
+        }
+        c+=1;
+    }
+    if nlen > 0 {
+        let name_src = p + 4;
+        if name_src + nlen <= input.len() {
+            output[name_off..name_off+nlen].copy_from_slice(&input[name_src..name_src+nlen]);
+        }
+    }
+    total as i64
+}
+
+// URM1 (64 bytes): meshrenderer meta (minimal: gameobject pptr + materialCount unknown => 0 for now)
+fn decode_unity_meshrenderer_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 64 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"URM1"); write_u32_le(output,4,1);
+    if input.len() < 12 { return CORRUPT; }
+    let (go_f,go_p)=read_pptr(input,0).unwrap_or((0,0));
+    write_i32_le(output,8,go_f); write_i64_le(output,12,go_p);
+    // materialCount unknown in this minimal v1
+    write_u32_le(output,20,0);
+    64
+}
+
+// UMRD (48 bytes): minimal meshrenderer v1 (gameObject pptr only; material refs TODO)
+fn decode_unity_meshrenderer_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 48 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UMRD"); write_u32_le(output,4,1);
+    if input.len() < 12 { return CORRUPT; }
+    let (go_f,go_p)=read_pptr(input,0).unwrap_or((0,0));
+    write_i32_le(output,8,go_f); write_i64_le(output,12,go_p);
+    write_u32_le(output,20,0); // materialCount
+    48
+}
+
 // UTR1 v1 (96 bytes)
 // magic "UTR1"(4) ver u32
 // gameObject fileId i32 pathId i64
@@ -476,6 +573,14 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_transform_v1(input, output)
     } else if name == b"unity-meshfilter-v1" {
         decode_unity_meshfilter_v1(input, output)
+    } else if name == b"unity-gameobject-meta-v1" {
+        decode_unity_gameobject_meta_v1(input, output)
+    } else if name == b"unity-gameobject-v1" {
+        decode_unity_gameobject_v1(input, output)
+    } else if name == b"unity-meshrenderer-meta-v1" {
+        decode_unity_meshrenderer_meta_v1(input, output)
+    } else if name == b"unity-meshrenderer-v1" {
+        decode_unity_meshrenderer_v1(input, output)
     } else {
         UNSUPPORTED
     };
