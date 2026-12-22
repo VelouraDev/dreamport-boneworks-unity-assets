@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1","unity-gameobject-meta-v1","unity-gameobject-v1","unity-meshrenderer-meta-v1","unity-meshrenderer-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1","unity-gameobject-meta-v1","unity-gameobject-v1","unity-meshrenderer-meta-v1","unity-meshrenderer-v1","unity-texture2d-v1","unity-material-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -196,6 +196,118 @@ fn read_name_at(input: &[u8], off: usize) -> (i32, u32) {
     let bytes = &input[off+4..off+4+(n as usize)];
     let mut i=0usize; while i<bytes.len(){ hash ^= bytes[i] as u32; hash = hash.wrapping_mul(16777619); i+=1; }
     (n, hash)
+}
+
+fn find_streamdata(input: &[u8]) -> (u64,u32,String) {
+    // Find length-prefixed string ending with .resS/.resource
+    let mut i: usize = 0;
+    while i + 4 <= input.len() {
+        let n = read_i32_le(input, i).unwrap_or(-1);
+        if n > 4 && n < 260 {
+            let s0 = i + 4;
+            let s1 = s0 + (n as usize);
+            if s1 <= input.len() {
+                if let Ok(s) = core::str::from_utf8(&input[s0..s1]) {
+                    if s.ends_with(".resS") || s.ends_with(".resource") {
+                        // preceding fields are usually size(u32) and offset(u64) (or offset u32/u64 depending)
+                        if i >= 12 {
+                            let size = read_u32_le(input, i-4).unwrap_or(0);
+                            let off64 = read_u64_le(input, i-12).unwrap_or(0);
+                            return (off64, size, s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    (0,0,String::new())
+}
+fn read_u64_le(buf:&[u8], off:usize)->Option<u64>{
+    let lo = read_u32_le(buf,off)? as u64;
+    let hi = read_u32_le(buf,off+4)? as u64;
+    Some((hi<<32)|lo)
+}
+fn write_u64_le(out:&mut [u8], off:usize, v:u64){
+    write_u32_le(out,off,(v & 0xffff_ffff) as u32);
+    write_u32_le(out,off+4,((v>>32)&0xffff_ffff) as u32);
+}
+
+// UTX2 (128 bytes) Texture2D v1 best-effort
+// magic,ver,nameLen,nameHash,width,height,format,mipCount,streamOffset(u64),streamSize(u32),streamPathLen(u32),streamPathHash(u32)
+fn decode_unity_texture2d_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 128 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b=0; }
+    output[0..4].copy_from_slice(b"UTX2"); write_u32_le(output,4,1);
+    let name_len = read_name_len(input);
+    write_i32_le(output,8,name_len);
+    if name_len >= 0 {
+        let (n,h)=read_name_at(input,0); write_u32_le(output,12,n as u32); write_u32_le(output,16,h);
+    }
+    // heuristic width/height/format after name
+    let mut p = 4 + if name_len>0 { name_len as usize } else {0};
+    let rem = p % 4; if rem != 0 { p += 4-rem; }
+    // scan a small window for plausible width/height/format/mipCount
+    let mut w=0i32; let mut h=0i32; let mut fmt= -1i32; let mut mips=0i32;
+    let mut q=p;
+    while q + 20 <= input.len() && q < p + 128 {
+        let a=read_i32_le(input,q).unwrap_or(-1);
+        let b=read_i32_le(input,q+4).unwrap_or(-1);
+        let c=read_i32_le(input,q+8).unwrap_or(-1);
+        // common: width,height,completeImageSize,textureFormat,mipCount
+        let d=read_i32_le(input,q+12).unwrap_or(-1);
+        let e=read_i32_le(input,q+16).unwrap_or(-1);
+        if a>0 && a<=16384 && b>0 && b<=16384 && d>=0 && d<5000 && e>0 && e<=32 {
+            w=a; h=b; fmt=d; mips=e; break;
+        }
+        // alternate: width,height,textureFormat,mipCount
+        if a>0 && a<=16384 && b>0 && b<=16384 && c>=0 && c<5000 && d>0 && d<=32 {
+            w=a; h=b; fmt=c; mips=d; break;
+        }
+        q+=4;
+    }
+    write_i32_le(output,20,w); write_i32_le(output,24,h); write_i32_le(output,28,fmt); write_i32_le(output,32,mips);
+    let (soff, ssize, spath) = find_streamdata(input);
+    write_u64_le(output,40,soff); write_u32_le(output,48,ssize);
+    write_u32_le(output,52,spath.len() as u32);
+    // path hash
+    let mut sh:u32=2166136261; for bb in spath.as_bytes(){ sh ^= *bb as u32; sh = sh.wrapping_mul(16777619); }
+    write_u32_le(output,56,sh);
+    // copy path bytes at 64
+    let maxp = 128-64;
+    let ncopy = core::cmp::min(maxp, spath.len());
+    if ncopy>0 { output[64..64+ncopy].copy_from_slice(&spath.as_bytes()[..ncopy]); }
+    128
+}
+
+// UMA2 (128 bytes) Material v1 best-effort
+fn decode_unity_material_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 128 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b=0; }
+    output[0..4].copy_from_slice(b"UMA2"); write_u32_le(output,4,1);
+    let name_len = read_name_len(input);
+    write_i32_le(output,8,name_len);
+    if name_len >= 0 { let (n,h)=read_name_at(input,0); write_u32_le(output,12,n as u32); write_u32_le(output,16,h); }
+    // heuristic: look for _MainTex string and then a nearby pptr
+    let needle = b"_MainTex";
+    let mut main_off: usize = 0;
+    let mut i: usize = 0;
+    while i + needle.len() <= input.len() {
+        if &input[i..i+needle.len()] == needle { main_off = i; break; }
+        i+=1;
+    }
+    if main_off > 0 {
+        // scan forward for plausible pptr (fileId small, pathId > 0)
+        let mut q = main_off;
+        while q + 12 <= input.len() && q < main_off + 256 {
+            let (fid,pid)=read_pptr(input,q).unwrap_or((999, -1));
+            if fid >= -1 && fid < 1000 && pid > 0 {
+                write_i32_le(output,20,fid); write_i64_le(output,24,pid); break;
+            }
+            q += 4;
+        }
+    }
+    128
 }
 
 // UGM1 (64 bytes): gameobject meta
@@ -631,6 +743,10 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_meshrenderer_meta_v1(input, output)
     } else if name == b"unity-meshrenderer-v1" {
         decode_unity_meshrenderer_v1(input, output)
+    } else if name == b"unity-texture2d-v1" {
+        decode_unity_texture2d_v1(input, output)
+    } else if name == b"unity-material-v1" {
+        decode_unity_material_v1(input, output)
     } else {
         UNSUPPORTED
     };
