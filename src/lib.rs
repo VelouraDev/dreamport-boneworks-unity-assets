@@ -853,9 +853,26 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
     let version = match read_u32_be(&head, 8) { Some(v) => v, None => return CORRUPT };
     let data_offset = match read_u32_be(&head, 12) { Some(v) => v, None => return CORRUPT };
     let endian = head[16];
-    let _le = endian == 0;
+    let le = endian == 0;
 
-    if version < 7 || version > 100 { return UNSUPPORTED; }
+    // Raw blob container (.resS/.resource or unknown): expose fixed-size chunk entries.
+    let looks_unity = version >= 7 && version <= 100 && (endian == 0 || endian == 1) && (metadata_size as i64) <= container_len;
+    if !looks_unity {
+        let mut out: Vec<u8> = Vec::new();
+        let archive = format!("{{\"archive\":{{\"indexAt\":0,\"indexLength\":0,\"mount\":\"\"}}}}");
+        push_line(&mut out, &archive);
+        let chunk: u64 = 4 * 1024 * 1024;
+        let mut off: u64 = 0;
+        let total = container_len as u64;
+        while off < total {
+            let len = core::cmp::min(chunk, total - off);
+            let line = format!("{{\"path\":\"raw/chunk_{:016x}_{:08x}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
+                off, len, off, len, len);
+            push_line(&mut out, &line);
+            off += len;
+        }
+        unsafe { LAST_OUTPUT.clear(); LAST_OUTPUT.extend_from_slice(&out); return LAST_OUTPUT.len() as i64; }
+    }
 
     // Read metadata block (bounded)
     let meta_len = metadata_size as usize;
