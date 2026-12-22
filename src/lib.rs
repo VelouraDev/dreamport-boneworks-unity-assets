@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1","unity-gameobject-meta-v1","unity-gameobject-v1","unity-meshrenderer-meta-v1","unity-meshrenderer-v1","unity-texture2d-v1","unity-material-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1","unity-gameobject-meta-v1","unity-gameobject-v1","unity-meshrenderer-meta-v1","unity-meshrenderer-v1","unity-texture2d-v1","unity-material-v1","unity-texture-rgba-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -310,6 +310,72 @@ fn decode_unity_material_v1(input: &[u8], output: &mut [u8]) -> i64 {
     128
 }
 
+
+fn dec565(c:u16)->(u8,u8,u8){
+    let mut r=((c>>11)&0x1f) as u8; r=(r<<3)|(r>>2);
+    let mut g=((c>>5)&0x3f) as u8; g=(g<<2)|(g>>4);
+    let mut b=(c&0x1f) as u8; b=(b<<3)|(b>>2);
+    (r,g,b)
+}
+
+// Input: header 20 bytes: magic UTR2 ver width height format, then raw texture bytes.
+// Output: RGBA8 pixels width*height*4
+fn decode_unity_texture_rgba_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if input.len() < 20 { return CORRUPT; }
+    if &input[0..4] != b"UTR2" { return BAD_ARGUMENTS; }
+    let width = read_u32_le(input,8).unwrap_or(0) as usize;
+    let height = read_u32_le(input,12).unwrap_or(0) as usize;
+    let format = read_u32_le(input,16).unwrap_or(0) as i32;
+    if width==0 || height==0 || width>8192 || height>8192 { return BAD_ARGUMENTS; }
+    let need = width*height*4;
+    if output.len() != need { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b=0; }
+    let src=&input[20..];
+    if format == 4 { // RGBA32
+        let n=core::cmp::min(need, src.len()); output[..n].copy_from_slice(&src[..n]); return need as i64;
+    }
+    if format == 10 { // DXT1
+        let blocks_x=(width+3)/4; let blocks_y=(height+3)/4; let mut p=0usize;
+        for by in 0..blocks_y { for bx in 0..blocks_x {
+            if p+8>src.len() { return need as i64; }
+            let c0 = (src[p] as u16) | ((src[p+1] as u16)<<8);
+            let c1 = (src[p+2] as u16) | ((src[p+3] as u16)<<8);
+            let codes = (src[p+4] as u32) | ((src[p+5] as u32)<<8) | ((src[p+6] as u32)<<16) | ((src[p+7] as u32)<<24); p+=8;
+            let (r0,g0,b0)=dec565(c0); let (r1,g1,b1)=dec565(c1);
+            for py in 0..4 { for px in 0..4 {
+                let idx=((codes>>(2*(4*py+px)))&3) as u8;
+                let (r,g,b,a)= if c0>c1 { match idx {0=>(r0,g0,b0,255),1=>(r1,g1,b1,255),2=>(((2*r0 as u16 + r1 as u16)/3) as u8,((2*g0 as u16+g1 as u16)/3) as u8,((2*b0 as u16+b1 as u16)/3) as u8,255),_=>(((r0 as u16 + 2*r1 as u16)/3) as u8,((g0 as u16+2*g1 as u16)/3) as u8,((b0 as u16+2*b1 as u16)/3) as u8,255)} } else { match idx {0=>(r0,g0,b0,255),1=>(r1,g1,b1,255),2=>(((r0 as u16+r1 as u16)/2) as u8,((g0 as u16+g1 as u16)/2) as u8,((b0 as u16+b1 as u16)/2) as u8,255),_=>(0,0,0,0)} };
+                let x=bx*4+px; let y=by*4+py; if x<width && y<height { let o=(y*width+x)*4; output[o]=r; output[o+1]=g; output[o+2]=b; output[o+3]=a; }
+            }}
+        }}
+        return need as i64;
+    }
+    if format == 12 { // DXT5
+        let blocks_x=(width+3)/4; let blocks_y=(height+3)/4; let mut p=0usize;
+        for by in 0..blocks_y { for bx in 0..blocks_x {
+            if p+16>src.len() { return need as i64; }
+            let a0=src[p]; let a1=src[p+1];
+            let mut acodes:u64=0; let mut i=0usize; while i<6 { acodes |= (src[p+2+i] as u64) << (8*i); i+=1; }
+            let mut alphas=[0u8;8]; alphas[0]=a0; alphas[1]=a1;
+            if a0>a1 { let mut i=2usize; while i<8 { alphas[i]=(((6-(i as i32-1))*(a0 as i32) + ((i as i32-1))*(a1 as i32))/7) as u8; i+=1; } }
+            else { let mut i=2usize; while i<6 { alphas[i]=(((4-(i as i32-1))*(a0 as i32) + ((i as i32-1))*(a1 as i32))/5) as u8; i+=1; } alphas[6]=0; alphas[7]=255; }
+            p+=8;
+            let c0 = (src[p] as u16) | ((src[p+1] as u16)<<8);
+            let c1 = (src[p+2] as u16) | ((src[p+3] as u16)<<8);
+            let codes = (src[p+4] as u32) | ((src[p+5] as u32)<<8) | ((src[p+6] as u32)<<16) | ((src[p+7] as u32)<<24); p+=8;
+            let (r0,g0,b0)=dec565(c0); let (r1,g1,b1)=dec565(c1);
+            for py in 0..4 { for px in 0..4 {
+                let pix=4*py+px;
+                let aidx=((acodes>>(3*pix))&7) as usize;
+                let idx=((codes>>(2*pix))&3) as u8;
+                let (r,g,b)= match idx {0=>(r0,g0,b0),1=>(r1,g1,b1),2=>(((2*r0 as u16 + r1 as u16)/3) as u8,((2*g0 as u16+g1 as u16)/3) as u8,((2*b0 as u16+b1 as u16)/3) as u8),_=>(((r0 as u16 + 2*r1 as u16)/3) as u8,((g0 as u16+2*g1 as u16)/3) as u8,((b0 as u16+2*b1 as u16)/3) as u8)};
+                let x=bx*4+px; let y=by*4+py; if x<width && y<height { let o=(y*width+x)*4; output[o]=r; output[o+1]=g; output[o+2]=b; output[o+3]=alphas[aidx]; }
+            }}
+        }}
+        return need as i64;
+    }
+    UNSUPPORTED
+}
 // UGM1 (64 bytes): gameobject meta
 fn decode_unity_gameobject_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
     if output.len() < 64 { return BAD_ARGUMENTS; }
@@ -747,6 +813,8 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_texture2d_v1(input, output)
     } else if name == b"unity-material-v1" {
         decode_unity_material_v1(input, output)
+    } else if name == b"unity-texture-rgba-v1" {
+        decode_unity_texture_rgba_v1(input, output)
     } else {
         UNSUPPORTED
     };
