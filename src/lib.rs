@@ -261,29 +261,79 @@ fn decode_unity_gameobject_v1(input: &[u8], output: &mut [u8]) -> i64 {
     total as i64
 }
 
-// URM1 (64 bytes): meshrenderer meta (minimal: gameobject pptr + materialCount unknown => 0 for now)
+fn looks_like_pptr_array(input: &[u8], off: usize) -> Option<i32> {
+    let n = read_i32_le(input, off)?;
+    if n < 0 || n > 32 { return None; }
+    let need = off + 4 + (n as usize) * 12;
+    if need > input.len() { return None; }
+    let mut i = 0usize;
+    while i < (n as usize) {
+        let p = off + 4 + i*12;
+        let (fid, pid) = read_pptr(input, p)?;
+        if fid < -1 || fid > 20000 { return None; }
+        // pathId can be 0 for null pptr, else usually positive
+        if pid < 0 { return None; }
+        i += 1;
+    }
+    Some(n)
+}
+
+fn find_materials_pptr_array(input: &[u8]) -> (usize, i32) {
+    // heuristic: first plausible pptr array after initial component fields
+    let mut off: usize = 16;
+    while off + 4 <= input.len() {
+        if let Some(n) = looks_like_pptr_array(input, off) {
+            // avoid tiny false positives too early unless n>0; prefer arrays with n<=8
+            if n >= 0 && n <= 16 {
+                return (off, n);
+            }
+        }
+        off += 4;
+    }
+    (0, 0)
+}
+
+// URM1 (64 bytes): meshrenderer meta
 fn decode_unity_meshrenderer_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
     if output.len() < 64 { return BAD_ARGUMENTS; }
     for b in output.iter_mut() { *b = 0; }
     output[0..4].copy_from_slice(b"URM1"); write_u32_le(output,4,1);
     if input.len() < 12 { return CORRUPT; }
     let (go_f,go_p)=read_pptr(input,0).unwrap_or((0,0));
+    let (_mats_off, mat_count) = find_materials_pptr_array(input);
     write_i32_le(output,8,go_f); write_i64_le(output,12,go_p);
-    // materialCount unknown in this minimal v1
-    write_u32_le(output,20,0);
+    write_u32_le(output,20, if mat_count < 0 {0} else {mat_count as u32});
     64
 }
 
-// UMRD (48 bytes): minimal meshrenderer v1 (gameObject pptr only; material refs TODO)
+// UMRD variable: 32-byte header + matCount*12 bytes
+// header: magic,ver,goFileId,goPathId,matCount,matsOffset,reserved...
 fn decode_unity_meshrenderer_v1(input: &[u8], output: &mut [u8]) -> i64 {
-    if output.len() < 48 { return BAD_ARGUMENTS; }
-    for b in output.iter_mut() { *b = 0; }
-    output[0..4].copy_from_slice(b"UMRD"); write_u32_le(output,4,1);
     if input.len() < 12 { return CORRUPT; }
     let (go_f,go_p)=read_pptr(input,0).unwrap_or((0,0));
+    let (mats_off_in, mat_count) = find_materials_pptr_array(input);
+    let mat_count = if mat_count < 0 { 0 } else { mat_count as usize };
+    let header = 32usize;
+    let mats_bytes = mat_count * 12;
+    let total = header + mats_bytes;
+    if output.len() != total { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UMRD"); write_u32_le(output,4,1);
     write_i32_le(output,8,go_f); write_i64_le(output,12,go_p);
-    write_u32_le(output,20,0); // materialCount
-    48
+    write_u32_le(output,20, mat_count as u32);
+    write_u32_le(output,24, header as u32);
+    let mut i=0usize;
+    while i < mat_count {
+        let src = mats_off_in + 4 + i*12;
+        let dst = header + i*12;
+        if src+12 <= input.len() {
+            let (fid,pid)=read_pptr(input,src).unwrap_or((0,0));
+            write_i32_le(output,dst,fid);
+            write_i64_le(output,dst+4,pid);
+        }
+        i+=1;
+    }
+    total as i64
 }
 
 // UTR1 v1 (96 bytes)
