@@ -37,7 +37,7 @@ pub extern "C" fn dp_free(ptr: u32, len: u32) {
     }
 }
 
-const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1"]}"#;
+const DESCRIPTION: &[u8] = br#"{"readers":["boneworks-unity-assets"],"decoders":["unity-mesh-meta-v1","unity-asset-info-v1","unity-mesh-v1","unity-texture-meta-v1","unity-material-meta-v1","unity-transform-v1","unity-meshfilter-v1"]}"#;
 
 #[no_mangle]
 pub extern "C" fn dp_describe() -> i64 {
@@ -189,6 +189,66 @@ fn decode_unity_texture_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
 }
 
 // UMA1 v1 material meta (64 bytes)
+// UTR1 v1 (96 bytes)
+// magic "UTR1"(4) ver u32
+// gameObject fileId i32 pathId i64
+// localRotation x,y,z,w f32
+// localPosition x,y,z f32
+// localScale x,y,z f32
+// father fileId i32 pathId i64
+// childCount u32
+fn decode_unity_transform_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 96 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UTR1");
+    write_u32_le(output, 4, 1);
+    if input.len() < 56 { return CORRUPT; }
+    let mut p: usize = 0;
+    let (go_f, go_p) = match read_pptr(input, p) { Some(v)=>v, None=>return CORRUPT }; p += 12;
+    // rotation xyzw, position xyz, scale xyz (floats)
+    if p + 40 > input.len() { return CORRUPT; }
+    let rx = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let ry = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let rz = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let rw = read_f32_le(input,p).unwrap_or(1.0); p+=4;
+    let px = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let py = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let pz = read_f32_le(input,p).unwrap_or(0.0); p+=4;
+    let sx = read_f32_le(input,p).unwrap_or(1.0); p+=4;
+    let sy = read_f32_le(input,p).unwrap_or(1.0); p+=4;
+    let sz = read_f32_le(input,p).unwrap_or(1.0); p+=4;
+
+    let child_count = read_i32_le(input, p).unwrap_or(-1); p+=4;
+    if child_count < 0 || child_count > 100000 { return CORRUPT; }
+    let skip = (child_count as usize).saturating_mul(12);
+    if p + skip > input.len() { return CORRUPT; }
+    p += skip;
+    let (fa_f, fa_p) = if p + 12 <= input.len() { read_pptr(input,p).unwrap_or((0,0)) } else { (0,0) };
+
+    write_i32_le(output, 8, go_f); write_i64_le(output, 12, go_p);
+    write_f32_le(output, 20, rx); write_f32_le(output, 24, ry); write_f32_le(output, 28, rz); write_f32_le(output, 32, rw);
+    write_f32_le(output, 36, px); write_f32_le(output, 40, py); write_f32_le(output, 44, pz);
+    write_f32_le(output, 48, sx); write_f32_le(output, 52, sy); write_f32_le(output, 56, sz);
+    write_i32_le(output, 60, fa_f); write_i64_le(output, 64, fa_p);
+    write_u32_le(output, 72, child_count as u32);
+    96
+}
+
+// UMF1 v1 (48 bytes)
+// magic "UMF1" ver u32, gameObject pptr, mesh pptr
+fn decode_unity_meshfilter_v1(input: &[u8], output: &mut [u8]) -> i64 {
+    if output.len() < 48 { return BAD_ARGUMENTS; }
+    for b in output.iter_mut() { *b = 0; }
+    output[0..4].copy_from_slice(b"UMF1");
+    write_u32_le(output, 4, 1);
+    if input.len() < 24 { return CORRUPT; }
+    let (go_f, go_p) = match read_pptr(input,0) { Some(v)=>v, None=>return CORRUPT };
+    let (me_f, me_p) = match read_pptr(input,12) { Some(v)=>v, None=>return CORRUPT };
+    write_i32_le(output, 8, go_f); write_i64_le(output, 12, go_p);
+    write_i32_le(output, 20, me_f); write_i64_le(output, 24, me_p);
+    48
+}
+
 fn decode_unity_material_meta_v1(input: &[u8], output: &mut [u8]) -> i64 {
     if output.len() < 64 { return BAD_ARGUMENTS; }
     for b in output.iter_mut() { *b = 0; }
@@ -412,6 +472,10 @@ pub extern "C" fn dp_decode(name_ptr: u32, name_len: u32, in_ptr: u32, in_len: u
         decode_unity_texture_meta_v1(input, output)
     } else if name == b"unity-material-meta-v1" {
         decode_unity_material_meta_v1(input, output)
+    } else if name == b"unity-transform-v1" {
+        decode_unity_transform_v1(input, output)
+    } else if name == b"unity-meshfilter-v1" {
+        decode_unity_meshfilter_v1(input, output)
     } else {
         UNSUPPORTED
     };
@@ -434,6 +498,20 @@ fn read_i64_le(buf: &[u8], off: usize) -> Option<i64> {
     let lo = read_u32_le(buf, off)? as u64;
     let hi = read_u32_le(buf, off+4)? as u64;
     Some(((hi << 32) | lo) as i64)
+}
+fn read_f32_le(buf: &[u8], off: usize) -> Option<f32> {
+    Some(f32::from_bits(read_u32_le(buf, off)?))
+}
+fn read_pptr(buf: &[u8], off: usize) -> Option<(i32,i64)> {
+    let file_id = read_i32_le(buf, off)?;
+    let path_id = read_i64_le(buf, off+4)?;
+    Some((file_id, path_id))
+}
+fn write_f32_le(out: &mut [u8], off: usize, v: f32) { write_u32_le(out, off, v.to_bits()); }
+fn write_i64_le(out: &mut [u8], off: usize, v: i64) {
+    let u = v as u64;
+    write_u32_le(out, off, (u & 0xffff_ffff) as u32);
+    write_u32_le(out, off+4, ((u >> 32) & 0xffff_ffff) as u32);
 }
 
 fn push_line(out: &mut Vec<u8>, s: &str) {
