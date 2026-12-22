@@ -929,13 +929,13 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         let mut out: Vec<u8> = Vec::new();
         let archive = format!("{{\"archive\":{{\"indexAt\":0,\"indexLength\":0,\"mount\":\"\"}}}}");
         push_line(&mut out, &archive);
-        let chunk: u64 = 4 * 1024 * 1024;
+        let chunk: u64 = 16 * 1024 * 1024;
         let mut off: u64 = 0;
         let total = container_len as u64;
         while off < total {
             let len = core::cmp::min(chunk, total - off);
             let line = format!("{{\"path\":\"raw/chunk_{:016x}_{:08x}.bin\",\"offset\":{},\"length\":{},\"method\":0,\"size\":{},\"decoder\":\"stored\"}}",
-                off, len, off, len, len);
+                off, chunk as u32, off, len, len);
             push_line(&mut out, &line);
             off += len;
         }
