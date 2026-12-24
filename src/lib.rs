@@ -288,23 +288,34 @@ fn decode_unity_material_v1(input: &[u8], output: &mut [u8]) -> i64 {
     let name_len = read_name_len(input);
     write_i32_le(output,8,name_len);
     if name_len >= 0 { let (n,h)=read_name_at(input,0); write_u32_le(output,12,n as u32); write_u32_le(output,16,h); }
-    // heuristic: look for _MainTex string and then a nearby pptr
-    let needle = b"_MainTex";
-    let mut main_off: usize = 0;
-    let mut i: usize = 0;
-    while i + needle.len() <= input.len() {
-        if &input[i..i+needle.len()] == needle { main_off = i; break; }
-        i+=1;
-    }
-    if main_off > 0 {
-        // scan forward for plausible pptr (fileId small, pathId > 0)
-        let mut q = main_off;
-        while q + 12 <= input.len() && q < main_off + 256 {
-            let (fid,pid)=read_pptr(input,q).unwrap_or((999, -1));
-            if fid >= -1 && fid < 1000 && pid > 0 {
-                write_i32_le(output,20,fid); write_i64_le(output,24,pid); break;
+    // TexEnv key scan: keys in priority order; reject matches inside longer identifiers
+    // (e.g. "_MainTex_ST"); PPtr must sit exactly after the aligned key string.
+    let keys: [&[u8]; 5] = [b"_MainTex", b"_BaseMap", b"_AlbedoMap", b"_Albedo", b"_Diffuse"];
+    let mut found = false;
+    for key in keys.iter() {
+        if found { break; }
+        let mut i: usize = 0;
+        while i + key.len() <= input.len() {
+            if &input[i..i+key.len()] == *key {
+                let after = i + key.len();
+                let mut accept = true;
+                if after < input.len() {
+                    let nb = input[after];
+                    if key.len() % 4 != 0 { if nb != 0 { accept = false; } }
+                    else if nb > 64 { accept = false; }
+                }
+                if accept {
+                    let cand = (after + 3) & !3usize;
+                    if cand + 12 <= input.len() {
+                        if let Some((fid,pid)) = read_pptr(input, cand) {
+                            if fid >= 0 && fid <= 64 && pid > 0 {
+                                write_i32_le(output,20,fid); write_i64_le(output,24,pid); found = true; break;
+                            }
+                        }
+                    }
+                }
             }
-            q += 4;
+            i += 1;
         }
     }
     128
@@ -448,7 +459,7 @@ fn looks_like_pptr_array(input: &[u8], off: usize) -> Option<i32> {
     while i < (n as usize) {
         let p = off + 4 + i*12;
         let (fid, pid) = read_pptr(input, p)?;
-        if fid < -1 || fid > 20000 { return None; }
+        if fid < 0 || fid > 64 { return None; }
         // pathId can be 0 for null pptr, else usually positive
         if pid < 0 { return None; }
         i += 1;
@@ -457,7 +468,24 @@ fn looks_like_pptr_array(input: &[u8], off: usize) -> Option<i32> {
 }
 
 fn find_materials_pptr_array(input: &[u8]) -> (usize, i32) {
-    // heuristic: first plausible pptr array after initial component fields
+    // Exact v17 layout (proven by probe): m_Materials count at +64, then PPtr entries.
+    if input.len() >= 68 {
+        if let Some(cnt) = read_i32_le(input, 64) {
+            if cnt >= 0 && cnt <= 4096 && 68 + (cnt as usize) * 12 <= input.len() {
+                let mut ok = true;
+                let mut i = 0i32;
+                while i < cnt {
+                    match read_pptr(input, 68 + (i as usize) * 12) {
+                        Some((fid, pid)) => { if fid < 0 || fid > 64 || pid < 0 { ok = false; break; } }
+                        None => { ok = false; break; }
+                    }
+                    i += 1;
+                }
+                if ok { return (64, cnt); }
+            }
+        }
+    }
+    // Fallback heuristic scan (tightened validation in looks_like_pptr_array)
     let mut off: usize = 16;
     while off + 4 <= input.len() {
         if let Some(n) = looks_like_pptr_array(input, off) {
@@ -996,7 +1024,6 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
                 if p + 4 > meta.len() { ok_scripts = false; break; }
                 let _local_file_index = read_i32_le(&meta, p).unwrap_or(0); p += 4;
                 if version >= 14 {
-                    let rem = p % 4; if rem != 0 { p += 4-rem; }
                     if p + 8 > meta.len() { ok_scripts = false; break; }
                     p += 8;
                 } else {
@@ -1031,8 +1058,34 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
 
     if object_count < 0 || object_count > 2_000_000 { return CORRUPT; }
 
-    // External refs heuristic (best effort, from whole metadata)
+    // Externals: exact v17 table at p_obj (count, then per entry: tempEmpty cstring, GUID(16)+type(4), path cstring).
     let mut externals: Vec<String> = Vec::new();
+    let mut exact_ok = false;
+    {
+        let mut ep = p_obj;
+        if let Some(ext_count) = read_i32_le(&meta, ep) {
+            if ext_count >= 0 && ext_count <= 10000 {
+                let mut q = ep + 4;
+                let mut tmp: Vec<String> = Vec::new();
+                let mut ok = true;
+                let mut ei = 0i32;
+                while ei < ext_count {
+                    match read_cstring(&meta, q) { Some((_, nq)) => { q = nq; }, None => { ok = false; break; } }
+                    if q + 20 > meta.len() { ok = false; break; }
+                    q += 20;
+                    match read_cstring(&meta, q) {
+                        Some((s, nq)) if !s.is_empty() => { tmp.push(s); q = nq; }
+                        _ => { ok = false; break; }
+                    }
+                    ei += 1;
+                }
+                if ok { externals = tmp; exact_ok = true; }
+            }
+        }
+    }
+    if !exact_ok {
+    // External refs heuristic (best effort, from whole metadata)
+
     let mut i = 0usize;
     while i < meta.len() {
         let b = meta[i];
@@ -1059,6 +1112,8 @@ pub extern "C" fn dp_list(container_len: i64) -> i64 {
         } else {
             i = if j > i { j } else { i + 1 };
         }
+    }
+
     }
 
     // Fingerprint to avoid cross-container path collisions (multiple containers are listed/merged).
